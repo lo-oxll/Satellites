@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>صيّاد الأقمار | محاكي تنصيب الستلايت</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{background:#0d2238;color:#eef6ff;font:15px/1.6 Tahoma,sans-serif;height:100dvh;overflow:hidden}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.top,.bot{position:fixed;left:0;right:0;padding:12px;background:#0d2238d9;z-index:2}
+.top{top:0;padding-top:calc(10px + env(safe-area-inset-top))}
+.bot{bottom:0;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+select,button,input{font:inherit;border-radius:8px;border:0;padding:8px}
+select{width:100%}
+button{width:100%;background:#ffb627;color:#0d2238;font-weight:bold;margin-top:8px}
+.nums{display:flex;justify-content:space-between;margin-top:8px;text-align:center}
+.nums b{display:block;font-size:22px;color:#ffb627}
+.meter{height:18px;background:#ffffff26;border-radius:9px;overflow:hidden;margin:6px 0}
+.meter i{display:block;height:100%;width:0;background:#ffb627}
+#hint{font-size:17px;font-weight:bold;text-align:center}
+small{opacity:.75;display:block}
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+<div class="top">
+  <select id="sat" aria-label="القمر"></select>
+  <div class="nums">
+    <div>الاتجاه<b id="az">--</b></div>
+    <div>الارتفاع<b id="el">--</b></div>
+    <div>ميلان الإبرة<b id="sk">--</b></div>
+  </div>
+  <small id="loc">الموقع: لم يحدد بعد</small>
+</div>
+<div class="bot">
+  <div id="hint">اضغط ابدأ ووافق على الموقع والكاميرا والحساسات</div>
+  <div class="meter"><i id="bar"></i></div>
+  <div id="pct">قوة الإشارة (محاكاة): 0%</div>
+  <small>تصحيح البوصلة <input id="fix" type="range" min="-30" max="30" value="5"> <span id="fv">5°</span></small>
+  <button id="go">ابدأ</button>
+</div>
+<script>
+const $=id=>document.getElementById(id), R=Math.PI/180;
+const SATS=[['نايل سات 7° غرب',-7],['عربسات بدر 26° شرق',26],['عربسات 30.5° شرق',30.5],['هوت بيرد 13° شرق',13],['أسترا 19.2° شرق',19.2],['ترك سات 42° شرق',42],['ياه سات 52.5° شرق',52.5]];
+SATS.forEach((s,i)=>$('sat').add(new Option(s[0],i)));
+let lat=33.31, lon=44.36, o=null, offset=null, manual={az:180,el:30}, locked=false;
+
+function look(s){
+  const p=lat*R, d=(s-lon)*R, cb=Math.cos(p)*Math.cos(d);
+  return {az:(Math.atan2(Math.sin(d),-Math.sin(p)*Math.cos(d))/R+360)%360,
+          el:Math.atan2(cb-0.15126,Math.sqrt(1-cb*cb))/R,
+          sk:Math.atan(Math.sin(d)/Math.tan(p))/R};
+}
+const vec=(az,el)=>[Math.cos(el*R)*Math.sin(az*R),Math.cos(el*R)*Math.cos(az*R),Math.sin(el*R)];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+
+/* محاور الهاتف: يمين، أعلى، وجهة الكاميرا */
+function axes(){
+  if(!o){
+    const a=manual.az*R, e=manual.el*R;
+    return [[Math.cos(a),-Math.sin(a),0],[-Math.sin(e)*Math.sin(a),-Math.sin(e)*Math.cos(a),Math.cos(e)],vec(manual.az,manual.el)];
+  }
+  const a=(o.a-+$('fix').value)*R, b=o.b*R, g=o.g*R;
+  const cA=Math.cos(a),sA=Math.sin(a),cB=Math.cos(b),sB=Math.sin(b),cG=Math.cos(g),sG=Math.sin(g);
+  return [[cA*cG-sA*sB*sG, sA*cG+cA*sB*sG, -cB*sG],
+          [-cB*sA, cA*cB, sB],
+          [-cA*sG-sA*sB*cG, -sA*sG+cA*sB*cG, -cB*cG]];
+}
+
+function onOri(e){
+  if(e.beta==null) return;
+  let a=e.alpha;
+  if(e.webkitCompassHeading!=null){
+    if(Math.abs(e.beta)<60 && Math.abs(e.gamma)<45) offset=360-e.webkitCompassHeading-e.alpha;
+    if(offset==null){$('hint').textContent='امسك الهاتف مسطحاً لحظة لضبط البوصلة';return;}
+    a+=offset;
+  } else if(!e.absolute) return;
+  o={a,b:e.beta,g:e.gamma};
+}
+
+$('go').onclick=async()=>{
+  try{
+    if(window.DeviceOrientationEvent?.requestPermission) await DeviceOrientationEvent.requestPermission();
+  }catch(e){}
+  addEventListener('deviceorientationabsolute',onOri);
+  addEventListener('deviceorientation',onOri);
+  navigator.geolocation?.getCurrentPosition(p=>{
+    lat=p.coords.latitude; lon=p.coords.longitude;
+    $('loc').textContent=`موقعك: ${lat.toFixed(3)}، ${lon.toFixed(3)}`;
+  },()=>$('loc').textContent='تعذر تحديد الموقع، الحساب على بغداد',{enableHighAccuracy:true});
+  try{ $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}}); }
+  catch(e){ $('loc').textContent='الكاميرا لم تعمل. افتح الصفحة عبر رابط https'; }
+  $('go').hidden=true;
+};
+
+const c=$('c'), x=c.getContext('2d');
+let last=null;
+c.onpointerdown=e=>{last=e;};
+c.onpointerup=()=>last=null;
+c.onpointermove=e=>{
+  if(!last||o) return;
+  manual.az=(manual.az-(e.clientX-last.clientX)*.2+360)%360;
+  manual.el=Math.max(-10,Math.min(85,manual.el+(e.clientY-last.clientY)*.2));
+  last=e;
+};
+c.style.touchAction='none';
+$('fix').oninput=()=>$('fv').textContent=$('fix').value+'°';
+
+function draw(){
+  const w=c.width=innerWidth, h=c.height=innerHeight, f=h/2/Math.tan(32*R);
+  const [r,u,v]=axes(), sel=+$('sat').value, t=look(SATS[sel][1]);
+  SATS.forEach((s,i)=>{
+    const q=look(s[1]), d=vec(q.az,q.el), z=dot(d,v);
+    if(z<=0.1||q.el<0) return;
+    const px=w/2+f*dot(d,r)/z, py=h/2-f*dot(d,u)/z, on=i===sel;
+    x.strokeStyle=x.fillStyle=on?'#ffb627':'#fff';
+    x.lineWidth=3;
+    x.beginPath(); x.arc(px,py,on?26:5,0,7); on?x.stroke():x.fill();
+    x.font='13px Tahoma'; x.textAlign='center'; x.fillText(s[0],px,py+(on?44:20));
+  });
+  x.strokeStyle='#fff'; x.lineWidth=2;
+  x.beginPath(); x.moveTo(w/2-18,h/2); x.lineTo(w/2+18,h/2); x.moveTo(w/2,h/2-18); x.lineTo(w/2,h/2+18); x.stroke();
+
+  const err=Math.acos(Math.min(1,dot(vec(t.az,t.el),v)))/R;
+  const pct=Math.round(Math.max(0,1-err/30)**2*100);
+  const caz=(Math.atan2(v[0],v[1])/R+360)%360, cel=Math.asin(Math.max(-1,Math.min(1,v[2])))/R;
+  const da=(t.az-caz+540)%360-180, de=t.el-cel;
+  $('az').textContent=t.az.toFixed(1)+'°';
+  $('el').textContent=t.el.toFixed(1)+'°';
+  $('sk').textContent=Math.abs(t.sk).toFixed(0)+'°';
+  $('bar').style.width=pct+'%';
+  $('bar').style.background=err<3?'#3ddc84':'#ffb627';
+  $('pct').textContent=`قوة الإشارة (محاكاة): ${pct}%`;
+  if($('go').hidden){
+    $('hint').textContent=err<3?'✅ ثبّت هنا! هذا مكان القمر':
+      [Math.abs(da)>2?(da>0?'لف يمين ':'لف يسار ')+Math.abs(da).toFixed(0)+'°':'',
+       Math.abs(de)>2?(de>0?'ارفع ':'نزّل ')+Math.abs(de).toFixed(0)+'°':''].filter(Boolean).join(' ، ');
+    if(err<3&&!locked) navigator.vibrate?.(200);
+    locked=err<3;
+  }
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
