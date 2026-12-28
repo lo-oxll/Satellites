@@ -41,6 +41,7 @@ small{opacity:.75;display:block}
   <div id="pct">قوة الإشارة (محاكاة): 0%</div>
   <small>زاوية العدسة <input id="fov" type="range" min="45" max="90" value="67" aria-label="زاوية العدسة"> <span id="ov">67°</span></small>
   <small>تصحيح البوصلة <input id="fix" type="range" min="-30" max="30" value="5" aria-label="تصحيح البوصلة"> <span id="fv">5°</span></small>
+  <button id="cal" type="button" hidden>أعد ضبط الشمال</button>
   <button id="go">ابدأ</button>
 </div>
 <script>
@@ -83,8 +84,8 @@ function axes(now){
   if(!smooth) smooth=t;
   else{
     /* تنعيم تكيفي: قوي عند الثبات، سريع عند الحركة */
-    const move=Math.acos(Math.max(-1,Math.min(1,dot(smooth[2],t[2]))))/R;
-    const k=1-Math.exp(-dt/(move>3?45:160));
+    const move=Math.max(...[1,2].map(i=>Math.acos(Math.max(-1,Math.min(1,dot(smooth[i],t[i])))))) /R;
+    const k=move<.25?0:1-Math.exp(-dt/(move>3?45:160));
     const mix=i=>smooth[i].map((n,j)=>n+(t[i][j]-n)*k);
     const v=norm(mix(2)), u0=mix(1), p=dot(u0,v), u=norm(u0.map((n,j)=>n-p*v[j]));
     smooth=[cross(u,v).map(n=>-n),u,v];
@@ -94,8 +95,14 @@ function axes(now){
   return [x0.map((n,j)=>n*Math.cos(q)-y0[j]*Math.sin(q)), x0.map((n,j)=>n*Math.sin(q)+y0[j]*Math.cos(q)), v];
 }
 
-/* الجيروسكوب يثبت الصورة، والبوصلة تصحح الشمال ببطء حتى لا تهتز العلامات */
-function track(target){ off=off==null?target:off+wrap(target-off)*.02; }
+/* الجيروسكوب يثبت الصورة، والبوصلة تحدد الشمال مرة واحدة */
+/* يؤخذ متوسط أول 60 قراءة ثم يُقفل الشمال، فلا تنزلق العلامات بعدها */
+let samples=0;
+function track(target){
+  if(samples>=60) return;
+  samples++;
+  off=off==null?target:off+wrap(target-off)/samples;
+}
 const read=e=>({a:e.alpha,b:e.beta,g:e.gamma});
 
 function onRel(e){
@@ -115,7 +122,7 @@ function onAbs(e){
 }
 
 $('go').onclick=async()=>{
-  $('go').hidden=true;
+  $('go').hidden=true; $('cal').hidden=false;
   try{
     if(window.DeviceOrientationEvent?.requestPermission) await DeviceOrientationEvent.requestPermission();
   }catch(e){}
@@ -130,6 +137,8 @@ $('go').onclick=async()=>{
   }catch(e){ $('hint').dataset.cam='الكاميرا لم تعمل. افتح الرابط بـ https ووافق على الإذن'; }
   navigator.wakeLock?.request('screen').catch(()=>{});
 };
+
+$('cal').onclick=()=>{ off=null; samples=0; smooth=null; };
 
 const c=$('c'), x=c.getContext('2d');
 let last=null;
