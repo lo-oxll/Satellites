@@ -11,6 +11,7 @@ video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
 .top,.bot{position:fixed;left:0;right:0;padding:12px;background:#0d2238d9;z-index:2}
 .top{top:0;padding-top:calc(10px + env(safe-area-inset-top))}
 .bot{bottom:0;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
 select,button,input{font:inherit;border-radius:8px;border:0;padding:8px}
 select{width:100%}
 button{width:100%;background:#ffb627;color:#0d2238;font-weight:bold;margin-top:8px}
@@ -35,17 +36,18 @@ small{opacity:.75;display:block}
   <small id="loc">الموقع: لم يحدد بعد</small>
 </div>
 <div class="bot">
-  <div id="hint">اضغط ابدأ ووافق على الموقع والكاميرا والحساسات</div>
+  <div id="hint" aria-live="polite">اضغط ابدأ ووافق على الموقع والكاميرا والحساسات</div>
   <div class="meter"><i id="bar"></i></div>
   <div id="pct">قوة الإشارة (محاكاة): 0%</div>
-  <small>تصحيح البوصلة <input id="fix" type="range" min="-30" max="30" value="5"> <span id="fv">5°</span></small>
+  <small>زاوية العدسة <input id="fov" type="range" min="45" max="90" value="67" aria-label="زاوية العدسة"> <span id="ov">67°</span></small>
+  <small>تصحيح البوصلة <input id="fix" type="range" min="-30" max="30" value="5" aria-label="تصحيح البوصلة"> <span id="fv">5°</span></small>
   <button id="go">ابدأ</button>
 </div>
 <script>
 const $=id=>document.getElementById(id), R=Math.PI/180;
 const SATS=[['نايل سات 7° غرب',-7],['عربسات بدر 26° شرق',26],['عربسات 30.5° شرق',30.5],['هوت بيرد 13° شرق',13],['أسترا 19.2° شرق',19.2],['ترك سات 42° شرق',42],['ياه سات 52.5° شرق',52.5]];
 SATS.forEach((s,i)=>$('sat').add(new Option(s[0],i)));
-let lat=33.31, lon=44.36, o=null, offset=null, manual={az:180,el:30}, locked=false;
+let lat=33.31, lon=44.36, rel=null, abs=null, off=null, smooth=null, prev=0, manual={az:180,el:30}, locked=false;
 
 function look(s){
   const p=lat*R, d=(s-lon)*R, cb=Math.cos(p)*Math.cos(d);
@@ -56,43 +58,77 @@ function look(s){
 const vec=(az,el)=>[Math.cos(el*R)*Math.sin(az*R),Math.cos(el*R)*Math.cos(az*R),Math.sin(el*R)];
 const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 
-/* محاور الهاتف: يمين، أعلى، وجهة الكاميرا */
-function axes(){
-  if(!o){
-    const a=manual.az*R, e=manual.el*R;
-    return [[Math.cos(a),-Math.sin(a),0],[-Math.sin(e)*Math.sin(a),-Math.sin(e)*Math.cos(a),Math.cos(e)],vec(manual.az,manual.el)];
-  }
-  const a=(o.a-+$('fix').value)*R, b=o.b*R, g=o.g*R;
+/* محاور الهاتف: يمين، أعلى، وجهة الكاميرا (إحداثيات شرق، شمال، فوق) */
+function basis(o){
+  const a=o.a*R, b=o.b*R, g=o.g*R;
   const cA=Math.cos(a),sA=Math.sin(a),cB=Math.cos(b),sB=Math.sin(b),cG=Math.cos(g),sG=Math.sin(g);
   return [[cA*cG-sA*sB*sG, sA*cG+cA*sB*sG, -cB*sG],
           [-cB*sA, cA*cB, sB],
           [-cA*sG-sA*sB*cG, -sA*sG+cA*sB*cG, -cB*cG]];
 }
+const norm=a=>{const n=Math.hypot(...a)||1;return a.map(k=>k/n);};
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const wrap=d=>((d%360)+540)%360-180;
+const sensing=()=>rel?off!=null:!!abs;
 
-function onOri(e){
-  if(e.beta==null) return;
-  let a=e.alpha;
-  if(e.webkitCompassHeading!=null){
-    if(Math.abs(e.beta)<60 && Math.abs(e.gamma)<45) offset=360-e.webkitCompassHeading-e.alpha;
-    if(offset==null){$('hint').textContent='امسك الهاتف مسطحاً لحظة لضبط البوصلة';return;}
-    a+=offset;
-  } else if(!e.absolute) return;
-  o={a,b:e.beta,g:e.gamma};
+function axes(now){
+  const dt=Math.min(100,now-prev||16); prev=now;
+  if(!sensing()){
+    smooth=null;
+    const a=manual.az*R, e=manual.el*R;
+    return [[Math.cos(a),-Math.sin(a),0],[-Math.sin(e)*Math.sin(a),-Math.sin(e)*Math.cos(a),Math.cos(e)],vec(manual.az,manual.el)];
+  }
+  const o=rel?{a:rel.a+off,b:rel.b,g:rel.g}:abs;
+  const t=basis({a:o.a-+$('fix').value,b:o.b,g:o.g});
+  if(!smooth) smooth=t;
+  else{
+    /* تنعيم تكيفي: قوي عند الثبات، سريع عند الحركة */
+    const move=Math.acos(Math.max(-1,Math.min(1,dot(smooth[2],t[2]))))/R;
+    const k=1-Math.exp(-dt/(move>3?45:160));
+    const mix=i=>smooth[i].map((n,j)=>n+(t[i][j]-n)*k);
+    const v=norm(mix(2)), u0=mix(1), p=dot(u0,v), u=norm(u0.map((n,j)=>n-p*v[j]));
+    smooth=[cross(u,v).map(n=>-n),u,v];
+    if(dot(smooth[0],t[0])<0) smooth[0]=smooth[0].map(n=>-n);
+  }
+  const q=(screen.orientation?.angle??window.orientation??0)*R, [x0,y0,v]=smooth;
+  return [x0.map((n,j)=>n*Math.cos(q)-y0[j]*Math.sin(q)), x0.map((n,j)=>n*Math.sin(q)+y0[j]*Math.cos(q)), v];
+}
+
+/* الجيروسكوب يثبت الصورة، والبوصلة تصحح الشمال ببطء حتى لا تهتز العلامات */
+function track(target){ off=off==null?target:off+wrap(target-off)*.02; }
+const read=e=>({a:e.alpha,b:e.beta,g:e.gamma});
+
+function onRel(e){
+  if(e.beta==null||e.alpha==null) return;
+  if(e.absolute&&e.webkitCompassHeading==null){ abs=read(e); return; }
+  rel=read(e);
+  const h=e.webkitCompassHeading;
+  if(h!=null&&h>=0&&Math.abs(e.beta)<60&&Math.abs(e.gamma)<45) track(360-h-e.alpha);
+}
+function onAbs(e){
+  if(e.beta==null||e.alpha==null) return;
+  abs=read(e);
+  if(!rel) return;
+  const A=basis(abs), B=basis(rel);
+  const i=Math.hypot(B[2][0],B[2][1])>Math.hypot(B[1][0],B[1][1])?2:1;
+  track((Math.atan2(B[i][0],B[i][1])-Math.atan2(A[i][0],A[i][1]))/R);
 }
 
 $('go').onclick=async()=>{
+  $('go').hidden=true;
   try{
     if(window.DeviceOrientationEvent?.requestPermission) await DeviceOrientationEvent.requestPermission();
   }catch(e){}
-  addEventListener('deviceorientationabsolute',onOri);
-  addEventListener('deviceorientation',onOri);
+  addEventListener('deviceorientationabsolute',onAbs);
+  addEventListener('deviceorientation',onRel);
   navigator.geolocation?.getCurrentPosition(p=>{
     lat=p.coords.latitude; lon=p.coords.longitude;
     $('loc').textContent=`موقعك: ${lat.toFixed(3)}، ${lon.toFixed(3)}`;
-  },()=>$('loc').textContent='تعذر تحديد الموقع، الحساب على بغداد',{enableHighAccuracy:true});
-  try{ $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}}); }
-  catch(e){ $('loc').textContent='الكاميرا لم تعمل. افتح الصفحة عبر رابط https'; }
-  $('go').hidden=true;
+  },()=>$('loc').textContent='تعذر تحديد الموقع، الحساب على بغداد',{enableHighAccuracy:true,timeout:15000});
+  try{
+    $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}}});
+  }catch(e){ $('hint').dataset.cam='الكاميرا لم تعمل. افتح الرابط بـ https ووافق على الإذن'; }
+  navigator.wakeLock?.request('screen').catch(()=>{});
 };
 
 const c=$('c'), x=c.getContext('2d');
@@ -100,26 +136,68 @@ let last=null;
 c.onpointerdown=e=>{last=e;};
 c.onpointerup=()=>last=null;
 c.onpointermove=e=>{
-  if(!last||o) return;
+  if(!last||sensing()) return;
   manual.az=(manual.az-(e.clientX-last.clientX)*.2+360)%360;
   manual.el=Math.max(-10,Math.min(85,manual.el+(e.clientY-last.clientY)*.2));
   last=e;
 };
+c.onpointercancel=c.onpointerup;
 c.style.touchAction='none';
-$('fix').oninput=()=>$('fv').textContent=$('fix').value+'°';
+[['fix','fv'],['fov','ov']].forEach(([id,out])=>{
+  try{ const v=localStorage.getItem(id); if(v!==null) $(id).value=v; }catch(e){}
+  const show=()=>$(out).textContent=$(id).value+'°';
+  $(id).oninput=()=>{ show(); try{ localStorage.setItem(id,$(id).value); }catch(e){} };
+  show();
+});
 
-function draw(){
-  const w=c.width=innerWidth, h=c.height=innerHeight, f=h/2/Math.tan(32*R);
-  const [r,u,v]=axes(), sel=+$('sat').value, t=look(SATS[sel][1]);
-  SATS.forEach((s,i)=>{
-    const q=look(s[1]), d=vec(q.az,q.el), z=dot(d,v);
-    if(z<=0.1||q.el<0) return;
-    const px=w/2+f*dot(d,r)/z, py=h/2-f*dot(d,u)/z, on=i===sel;
+/* البعد البؤري بالبكسل، مع حساب قص الفيديو (object-fit: cover) */
+function focal(w,h){
+  const m=$('cam');
+  if(!m.videoWidth) return h/2/Math.tan(32*R);
+  return Math.max(m.videoWidth,m.videoHeight)/2/Math.tan(+$('fov').value/2*R)*Math.max(w/m.videoWidth,h/m.videoHeight);
+}
+
+function draw(now=0){
+  const w=innerWidth, h=innerHeight, k=Math.min(2,window.devicePixelRatio||1);
+  if(c.width!==Math.round(w*k)||c.height!==Math.round(h*k)){ c.width=Math.round(w*k); c.height=Math.round(h*k); }
+  x.setTransform(k,0,0,k,0,0); x.clearRect(0,0,w,h);
+  const f=focal(w,h), [r,u,v]=axes(now), sel=+$('sat').value, t=look(SATS[sel][1]);
+  const proj=(az,el)=>{const d=vec(az,el), z=dot(d,v), dx=dot(d,r), dy=-dot(d,u);
+    return {z,dx,dy,px:w/2+f*dx/z,py:h/2+f*dy/z};};
+  const path=pts=>{ x.beginPath(); let pen=false;
+    pts.forEach(p=>{ if(p.z<=0.2){pen=false;return;} pen?x.lineTo(p.px,p.py):x.moveTo(p.px,p.py); pen=true; });
+    x.stroke(); };
+  x.textAlign='center'; x.font='13px Tahoma'; x.lineWidth=1;
+
+  /* الأفق والاتجاهات */
+  x.strokeStyle='#ffffff80'; x.fillStyle='#fff';
+  path(Array.from({length:121},(_,i)=>proj(i*3,0)));
+  ['شمال','شرق','جنوب','غرب'].forEach((n,i)=>{const p=proj(i*90,0); if(p.z>0.2) x.fillText(n,p.px,p.py+18);});
+
+  /* قوس الأقمار الثابتة */
+  x.strokeStyle='#ffb62780'; x.setLineDash([6,6]);
+  path(Array.from({length:81},(_,i)=>look(lon-80+i*2)).filter(q=>q.el>=0).map(q=>proj(q.az,q.el)));
+  x.setLineDash([]); x.lineWidth=3;
+
+  let seen=false;
+  SATS.map((s,i)=>[s,i]).sort((a,b)=>a[0][1]-b[0][1]).forEach(([s,i],n)=>{
+    const q=look(s[1]), p=proj(q.az,q.el), on=i===sel;
+    if(p.z<=0.2||q.el<0) return;
+    if(on) seen=p.px>20&&p.px<w-20&&p.py>20&&p.py<h-20;
     x.strokeStyle=x.fillStyle=on?'#ffb627':'#fff';
-    x.lineWidth=3;
-    x.beginPath(); x.arc(px,py,on?26:5,0,7); on?x.stroke():x.fill();
-    x.font='13px Tahoma'; x.textAlign='center'; x.fillText(s[0],px,py+(on?44:20));
+    x.beginPath(); x.arc(p.px,p.py,on?26:5,0,7); on?x.stroke():x.fill();
+    x.fillText(s[0],p.px,p.py+(on?44:n%2?-12:20));
   });
+
+  /* سهم نحو القمر المختار عندما يكون خارج الشاشة */
+  if(!seen&&t.el>=0){
+    const p=proj(t.az,t.el), a=p.z<0&&Math.hypot(p.dx,p.dy)<.01?0:Math.atan2(p.dy,p.dx);
+    const top=document.querySelector('.top').offsetHeight, bot=document.querySelector('.bot').offsetHeight;
+    const cy=(top+h-bot)/2, hw=w/2-30, hh=Math.max(20,(h-bot-top)/2-30);
+    const d=Math.min(hw/Math.abs(Math.cos(a)||1e-6),hh/Math.abs(Math.sin(a)||1e-6));
+    x.save(); x.translate(w/2+d*Math.cos(a),cy+d*Math.sin(a)); x.rotate(a);
+    x.fillStyle='#ffb627'; x.beginPath(); x.moveTo(18,0); x.lineTo(-12,-14); x.lineTo(-12,14); x.fill(); x.restore();
+  }
   x.strokeStyle='#fff'; x.lineWidth=2;
   x.beginPath(); x.moveTo(w/2-18,h/2); x.lineTo(w/2+18,h/2); x.moveTo(w/2,h/2-18); x.lineTo(w/2,h/2+18); x.stroke();
 
@@ -134,11 +212,15 @@ function draw(){
   $('bar').style.background=err<3?'#3ddc84':'#ffb627';
   $('pct').textContent=`قوة الإشارة (محاكاة): ${pct}%`;
   if($('go').hidden){
-    $('hint').textContent=err<3?'✅ ثبّت هنا! هذا مكان القمر':
+    $('hint').textContent=$('hint').dataset.cam&&!sensing()?$('hint').dataset.cam:
+      !sensing()?(rel?'امسك الهاتف مسطحاً لحظة لضبط البوصلة':'لا توجد قراءة بوصلة، اسحب الشاشة للتحريك'):
+      t.el<0?'هذا القمر تحت الأفق من موقعك':
+      err<3?'✅ ثبّت هنا! هذا مكان القمر':
       [Math.abs(da)>2?(da>0?'لف يمين ':'لف يسار ')+Math.abs(da).toFixed(0)+'°':'',
        Math.abs(de)>2?(de>0?'ارفع ':'نزّل ')+Math.abs(de).toFixed(0)+'°':''].filter(Boolean).join(' ، ');
-    if(err<3&&!locked) navigator.vibrate?.(200);
-    locked=err<3;
+    const hit=sensing()&&t.el>=0&&err<3;
+    if(hit&&!locked) navigator.vibrate?.(200);
+    locked=hit;
   }
   requestAnimationFrame(draw);
 }
